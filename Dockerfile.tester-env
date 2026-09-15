@@ -1,0 +1,50 @@
+FROM golang:1.26-bookworm AS builder
+
+WORKDIR /src
+
+# Cache Go module downloads separately from source (mutation workflow:
+# small source edits must not re-download deps).
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Frontend dists are downloaded from release artifacts per release.yml
+# (script/fetch-frontends.sh); they are embedded via //go:embed *-dist.
+# Fetched after the full source copy since targets live under cmd/dashboard/.
+# NOTE: fetch + swag + build re-run on any source mutation, but the Go module
+# cache and build cache persist via BuildKit cache mounts, so small mutations
+# only recompile changed packages instead of all dependencies.
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -sL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/bin/yq \
+    && chmod +x /usr/bin/yq \
+    && bash script/fetch-frontends.sh
+
+# Generate swagger docs package (release.yml: swag init), required by controller.go.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/root/go/bin \
+    sh -c 'export PATH="$PATH:/root/go/bin" && (command -v swag >/dev/null || go install github.com/swaggo/swag/cmd/swag@latest) && swag init --pd -d cmd/dashboard -g main.go -o cmd/dashboard/docs'
+
+# Now build.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags go_json -o /out/app ./cmd/dashboard
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /dashboard
+COPY --from=builder /out/app ./app
+COPY script/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh ./app
+
+VOLUME ["/dashboard/data"]
+EXPOSE 8008
+ARG TZ=Asia/Shanghai
+ENV TZ=$TZ
+ENTRYPOINT ["/entrypoint.sh"]

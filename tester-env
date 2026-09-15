@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# Nezha Monitoring Dashboard - Tester Environment CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, seed-verify-minimal, reset, stop, logs, status
+set -euo pipefail
+
+RUN_ID="${RUN_ID:-default}"
+PORT="${PORT:-18180}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+TESTER_ENV_APP="${TESTER_ENV_APP:-nezha}"
+TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+    CONTAINER_NAME="tester-env-nezha${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-nezha:dev}"
+    DATA_VOLUME="nezha-data${suffix}"
+}
+
+wait_healthy() {
+    echo "==> Waiting for dashboard to respond..."
+    for i in $(seq 1 60); do
+        if curl -fs -o /dev/null "http://localhost:${PORT}/api/v1/setting" 2>/dev/null; then
+            echo "==> Dashboard is up (attempt ${i})."
+            return 0
+        fi
+        sleep 2
+    done
+    echo "ERROR: dashboard did not respond at http://localhost:${PORT}/api/v1/setting"
+    docker logs "${CONTAINER_NAME}" 2>&1 | tail -30 || true
+    return 1
+}
+
+cmd_deploy() {
+    refresh_names
+    echo "==> Building Docker image ${IMAGE_NAME} from editable source..."
+    docker build \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        -f "${SCRIPT_DIR}/Dockerfile.tester-env" \
+        -t "${IMAGE_NAME}" \
+        "${SCRIPT_DIR}"
+
+    echo "==> Removing stale container if present..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    docker rm "${CONTAINER_NAME}" 2>/dev/null || true
+
+    echo "==> Creating data volume ${DATA_VOLUME}..."
+    docker volume create \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID}}" \
+        "${DATA_VOLUME}" >/dev/null || true
+
+    echo "==> Starting dashboard on port ${PORT} (container 8008)..."
+    docker run -d --name "${CONTAINER_NAME}" \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID}}" \
+        -p "${PORT}:8008" \
+        -v "${DATA_VOLUME}:/dashboard/data" \
+        "${IMAGE_NAME}"
+
+    wait_healthy
+    echo "==> Deployment complete."
+    echo "==> URL: http://localhost:${PORT} (browser MCP: http://host.docker.internal:${PORT}/)"
+    echo "==> Credentials: admin / admin (first-run bootstrap, change after login)"
+}
+
+# Deterministic acceptance seed: small coherent "acme-ops" monitoring setup.
+# 2 notifications (webhooks, skip_check) -> 2 groups -> 3 alert rules + 3 services.
+# All names fixed; services use cover=0 (all servers) so no agent servers needed.
+api_login() {
+    local base="$1" jar="$2"
+    local login
+    login="$(curl -s -c "${jar}" -X POST "${base}/api/v1/login" \
+        -H 'Content-Type: application/json' \
+        -d '{"username":"admin","password":"admin"}')"
+    echo "${login}" | jq -e '.success == true and (.data.token | length > 0)' >/dev/null \
+        || { echo "ERROR: login failed: ${login}"; return 1; }
+    local token csrf
+    token="$(echo "${login}" | jq -r '.data.token')"
+    csrf="$(grep -i 'nz-csrf' "${jar}" | awk '{print $NF}' | tr -d '\r\n' | tail -1)"
+    printf '%s\n%s' "${token}" "${csrf}"
+}
+
+cmd_seed() {
+    refresh_names
+    local base="http://localhost:${PORT}"
+    local jar
+    jar="$(mktemp)"
+    rm_jar() { rm -f "${jar:-}"; }
+    trap rm_jar RETURN
+
+    local creds token csrf
+    creds="$(api_login "${base}" "${jar}")" || return 1
+    token="$(echo "${creds}" | sed -n '1p')"
+    csrf="$(echo "${creds}" | sed -n '2p')"
+    local AH=()
+    auth_post() { # auth_post <path> <json> -> prints body
+        curl -s -b "${jar}" -X POST "${base}/api/v1/$1" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${token}" \
+            -H "X-CSRF-Token: ${csrf}" \
+            -d "$2"
+    }
+    auth_get() { # auth_get <path> -> prints body
+        curl -s -b "${jar}" "${base}/api/v1/$1" \
+            -H "Authorization: Bearer ${token}"
+    }
+    need_success() { # need_success <label> <body>
+        echo "$2" | jq -e '.success == true' >/dev/null \
+            || { echo "ERROR: $1 failed: $2"; return 1; }
+    }
+
+    echo "==> Seeding notifications..."
+    local r n1 n2
+    r="$(auth_post notification '{"name":"ops-webhook-primary","url":"https://ops.example.com/hooks/nezha-primary","request_method":2,"request_type":1,"skip_check":true}')"
+    need_success "create notification ops-webhook-primary" "${r}" || return 1
+    n1="$(echo "${r}" | jq -r '.data')"
+    r="$(auth_post notification '{"name":"ops-webhook-backup","url":"https://ops.example.com/hooks/nezha-backup","request_method":2,"request_type":1,"skip_check":true}')"
+    need_success "create notification ops-webhook-backup" "${r}" || return 1
+    n2="$(echo "${r}" | jq -r '.data')"
+
+    echo "==> Seeding notification groups..."
+    local g1 g2
+    r="$(auth_post notification-group "{\"name\":\"ops-oncall\",\"notifications\":[${n1},${n2}]}")"
+    need_success "create group ops-oncall" "${r}" || return 1
+    g1="$(echo "${r}" | jq -r '.data')"
+    r="$(auth_post notification-group "{\"name\":\"ops-backup\",\"notifications\":[${n2}]}")"
+    need_success "create group ops-backup" "${r}" || return 1
+    g2="$(echo "${r}" | jq -r '.data')"
+
+    echo "==> Seeding alert rules..."
+    r="$(auth_post alert-rule "{\"name\":\"high-cpu-warning\",\"rules\":[{\"type\":\"cpu\",\"max\":90,\"duration\":60,\"cover\":0,\"ignore\":{}}],\"notification_group_id\":${g1},\"trigger_mode\":0,\"enable\":true,\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[]}")"
+    need_success "create alert high-cpu-warning" "${r}" || return 1
+    r="$(auth_post alert-rule "{\"name\":\"memory-critical\",\"rules\":[{\"type\":\"memory\",\"max\":95,\"duration\":120,\"cover\":0,\"ignore\":{}}],\"notification_group_id\":${g1},\"trigger_mode\":0,\"enable\":true,\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[]}")"
+    need_success "create alert memory-critical" "${r}" || return 1
+    r="$(auth_post alert-rule "{\"name\":\"server-offline-watch\",\"rules\":[{\"type\":\"offline\",\"duration\":300,\"cover\":0,\"ignore\":{}}],\"notification_group_id\":${g2},\"trigger_mode\":0,\"enable\":false,\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[]}")"
+    need_success "create alert server-offline-watch" "${r}" || return 1
+
+    echo "==> Seeding service monitors..."
+    r="$(auth_post service "{\"name\":\"storefront-site\",\"target\":\"https://shop.example.com\",\"type\":1,\"cover\":0,\"duration\":60,\"notify\":true,\"notification_group_id\":${g1},\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[],\"skip_servers\":{}}")"
+    need_success "create service storefront-site" "${r}" || return 1
+    r="$(auth_post service "{\"name\":\"gateway-ping\",\"target\":\"gw.example.com\",\"type\":2,\"cover\":0,\"duration\":60,\"notify\":false,\"notification_group_id\":${g2},\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[],\"skip_servers\":{}}")"
+    need_success "create service gateway-ping" "${r}" || return 1
+    r="$(auth_post service "{\"name\":\"api-tcp-probe\",\"target\":\"api.example.com:443\",\"type\":3,\"cover\":0,\"duration\":60,\"notify\":false,\"notification_group_id\":${g1},\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[],\"skip_servers\":{}}")"
+    need_success "create service api-tcp-probe" "${r}" || return 1
+
+    echo "==> seed PASS (2 notifications, 2 groups, 3 alert rules, 3 services)."
+}
+
+cmd_verify() {
+    refresh_names
+    local base="http://localhost:${PORT}"
+    local jar
+    jar="$(mktemp)"
+    rm_jar() { rm -f "${jar:-}"; }
+    trap rm_jar RETURN
+
+    local creds token
+    creds="$(api_login "${base}" "${jar}")" || return 1
+    token="$(echo "${creds}" | sed -n '1p')"
+    local fail=0
+    check() { # check <label> <jq-program> <url-path>
+        local label="$1" prog="$2" path="$3"
+        local body
+        body="$(curl -s -b "${jar}" "${base}/api/v1/${path}" -H "Authorization: Bearer ${token}")"
+        if echo "${body}" | jq -e "${prog}" >/dev/null; then
+            echo "ok: ${label}"
+        else
+            echo "MISMATCH: ${label}: ${body}"
+            fail=1
+        fi
+    }
+
+    check "2 notifications with fixed names" \
+        '.success == true and ([.data[] | .name] | sort == ["ops-webhook-backup","ops-webhook-primary"])' \
+        "notification"
+    check "2 notification groups with fixed names + membership" \
+        '.success == true and ([.data[] | .group.name] | sort == ["ops-backup","ops-oncall"]) and ([.data[] | select(.group.name=="ops-oncall") | .notifications | sort] | .[0] | length == 2) and ([.data[] | select(.group.name=="ops-backup") | .notifications | length] | .[0] == 1)' \
+        "notification-group"
+    check "3 alert rules with fixed names + enable flags + non-null arrays" \
+        '.success == true and ([.data[] | .name] | sort == ["high-cpu-warning","memory-critical","server-offline-watch"]) and ([.data[] | select(.name=="server-offline-watch") | .enable] | .[0] == false) and ([.data[] | select(.name=="high-cpu-warning") | .rules[0].type] | .[0] == "cpu") and ([.data[] | select(.fail_trigger_tasks == null or .recover_trigger_tasks == null)] | length == 0)' \
+        "alert-rule"
+    check "3 service monitors with fixed names + types + non-null arrays" \
+        '.success == true and ([.data[] | .name] | sort == ["api-tcp-probe","gateway-ping","storefront-site"]) and ([.data[] | select(.name=="storefront-site") | .type] | .[0] == 1) and ([.data[] | select(.name=="gateway-ping") | .type] | .[0] == 2) and ([.data[] | select(.name=="api-tcp-probe") | .type] | .[0] == 3) and ([.data[] | select(.fail_trigger_tasks == null or .recover_trigger_tasks == null or .skip_servers == null)] | length == 0)' \
+        "service/list"
+
+    if [[ "${fail}" -ne 0 ]]; then
+        echo "==> verify FAIL"
+        return 1
+    fi
+    echo "==> verify PASS (2 notifications, 2 groups, 3 alert rules, 3 services)."
+}
+
+# Minimal oracle: admin/admin login + one notification-group CRUD roundtrip.
+# Full realistic seed data is owned by seed-engineer; this only proves the
+# deploy + reset + auth + write path is deterministic.
+cmd_seed_verify_minimal() {
+    refresh_names
+    local base="http://localhost:${PORT}"
+    local jar
+    jar="$(mktemp)"
+    rm_jar() { rm -f "${jar:-}"; }
+    trap rm_jar RETURN
+
+    echo "==> Logging in as admin/admin..."
+    local login
+    login="$(curl -s -c "${jar}" -X POST "${base}/api/v1/login" \
+        -H 'Content-Type: application/json' \
+        -d '{"username":"admin","password":"admin"}')"
+    echo "${login}" | jq -e '.success == true and (.data.token | length > 0)' >/dev/null \
+        || { echo "ERROR: login failed: ${login}"; return 1; }
+    local token csrf
+    token="$(echo "${login}" | jq -r '.data.token')"
+    csrf="$(grep -i 'nz-csrf' "${jar}" | awk '{print $NF}' | tr -d '\r\n' | tail -1)"
+
+    echo "==> Creating notification group 'tester-env-oracle'..."
+    local created
+    created="$(curl -s -b "${jar}" -X POST "${base}/api/v1/notification-group" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer ${token}" \
+        -H "X-CSRF-Token: ${csrf}" \
+        -d '{"name":"tester-env-oracle"}')"
+    echo "${created}" | jq -e '.success == true' >/dev/null \
+        || { echo "ERROR: create notification-group failed: ${created}"; return 1; }
+    local gid
+    gid="$(echo "${created}" | jq -r '.data')"
+
+    echo "==> Asserting notification group visible in list (id=${gid})..."
+    local listed
+    listed="$(curl -s -b "${jar}" "${base}/api/v1/notification-group" \
+        -H "Authorization: Bearer ${token}")"
+    echo "${listed}" | jq -e --argjson id "${gid}" \
+        '.success == true and ([.data[]? | select(.group.id == $id and .group.name == "tester-env-oracle")] | length == 1)' >/dev/null \
+        || { echo "ERROR: oracle row missing from list: ${listed}"; return 1; }
+
+    echo "==> Deleting oracle notification group (id=${gid})..."
+    local deleted
+    deleted="$(curl -s -b "${jar}" -X POST "${base}/api/v1/batch-delete/notification-group" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer ${token}" \
+        -H "X-CSRF-Token: ${csrf}" \
+        -d "[${gid}]")"
+    echo "${deleted}" | jq -e '.success == true' >/dev/null \
+        || { echo "ERROR: delete failed: ${deleted}"; return 1; }
+
+    echo "==> Confirming oracle row gone..."
+    local relisted
+    relisted="$(curl -s -b "${jar}" "${base}/api/v1/notification-group" \
+        -H "Authorization: Bearer ${token}")"
+    echo "${relisted}" | jq -e --argjson id "${gid}" \
+        '.success == true and ([.data[]? | select(.group.id == $id)] | length == 0)' >/dev/null \
+        || { echo "ERROR: oracle row still present: ${relisted}"; return 1; }
+
+    echo "==> seed-verify-minimal PASS (login + notification-group CRUD oracle)."
+}
+
+cmd_reset() {
+    refresh_names
+    echo "==> Resetting environment (container + data volume)..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    docker rm "${CONTAINER_NAME}" 2>/dev/null || true
+    docker volume rm "${DATA_VOLUME}" 2>/dev/null || true
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+cmd_stop() {
+    refresh_names
+    echo "==> Stopping container (preserves data)..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    refresh_names
+    docker logs "${CONTAINER_NAME}" 2>&1 | tail -100 || echo "Container not running."
+}
+
+cmd_status() {
+    refresh_names
+    if docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
+        echo "Status: RUNNING"
+        echo "URL: http://localhost:${PORT}"
+        echo "Browser MCP URL: http://host.docker.internal:${PORT}/"
+        echo "Container: ${CONTAINER_NAME}"
+    else
+        echo "Status: NOT RUNNING"
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+Nezha Monitoring Dashboard - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+   or: RUN_ID=<id> PORT=<port> ./tester-env <command>
+
+Commands:
+  deploy               Build image from source, start container, wait for health
+  seed                 Create deterministic acceptance seed (2 notif, 2 groups, 3 alerts, 3 services)
+  verify               Assert exact seed counts/names via API (exit non-zero on mismatch)
+  seed-verify-minimal  Login (admin/admin) + notification-group CRUD oracle
+  reset                Stop container, remove container and data volume (not image)
+  stop                 Stop container (preserves data)
+  logs                 Tail container logs
+  status               Show container status and URLs
+  help                 Show this help message
+
+Options:
+  --run-id <id>   Isolate container and volume names for parallel runs.
+                  Default: default (env RUN_ID)
+  --port <port>   Host port bound to container port 8008.
+                  Default: 18180 (env PORT)
+
+Env:
+  IMAGE_TAG       Content-addressed image tag from scripts/rl-env.
+                  Manual invocations default to tester-env-nezha:dev.
+
+Typical workflow:
+  ./tester-env deploy
+  ./tester-env seed-verify-minimal
+  ./tester-env reset
+
+Credentials: admin / admin (first-run bootstrap on empty SQLite DB)
+Reset path: wipe data volume (SQLite data/sqlite.db) -> redeploy -> clean
+Caveats: GeoIP DB is a 5-byte stub (release fetches real DB with IPINFO_TOKEN);
+  startup verified working with stub. Dashboard alone shows empty/offline
+  servers until agents connect; CRUD oracle above is the state-change proof.
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
+            --port) PORT="${2:?--port requires a value}"; shift 2 ;;
+            --help|-h) cmd_help; exit 0 ;;
+            *) echo "Unknown option: $1"; cmd_help; exit 1 ;;
+        esac
+    done
+    refresh_names
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        seed-verify-minimal) cmd_seed_verify_minimal ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *) echo "Unknown command: ${cmd}"; cmd_help; exit 1 ;;
+    esac
+}
+
+main "$@"
