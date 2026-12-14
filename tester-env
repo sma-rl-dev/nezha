@@ -77,16 +77,17 @@ cmd_deploy() {
 }
 
 # Deterministic acceptance seed: small coherent "acme-ops" monitoring setup.
-# 2 notifications (webhooks, skip_check) -> 2 groups -> 3 alert rules + 3 services.
-# All names fixed; services use cover=0 (all servers) so no agent servers needed.
+# 2 admin notifications (webhooks, skip_check) -> 2 admin groups -> 3 alert
+# rules + 3 services, plus routing-member (RoleMember) owning 1 webhook
+# notifier -> 1 member group. All names fixed; services use cover=0.
 # Plus 1 offline public server (edge-node-01, id 9001, HideForGuest=false) via
 # direct SQLite INSERT + container restart, for public service-summary scenarios.
-api_login() {
-    local base="$1" jar="$2"
+api_login() { # api_login <base> <jar> [username] [password] (defaults admin/admin)
+    local base="$1" jar="$2" username="${3:-admin}" password="${4:-admin}"
     local login
     login="$(curl -s -c "${jar}" -X POST "${base}/api/v1/login" \
         -H 'Content-Type: application/json' \
-        -d '{"username":"admin","password":"admin"}')"
+        -d "{\"username\":\"${username}\",\"password\":\"${password}\"}")"
     echo "${login}" | jq -e '.success == true and (.data.token | length > 0)' >/dev/null \
         || { echo "ERROR: login failed: ${login}"; return 1; }
     local token csrf
@@ -158,6 +159,64 @@ cmd_seed() {
     r="$(auth_post service "{\"name\":\"api-tcp-probe\",\"target\":\"api.example.com:443\",\"type\":3,\"cover\":0,\"duration\":60,\"notify\":false,\"notification_group_id\":${g1},\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[],\"skip_servers\":{}}")"
     need_success "create service api-tcp-probe" "${r}" || return 1
 
+    # Deterministic routing-member identity + member-owned routing group for
+    # member visibility scenarios. Member user/notifier/group are created via
+    # normal APIs under their own auth (ownership is automatic from context);
+    # each step skips when the fixed name already exists (idempotent).
+    echo "==> Seeding routing-member identity..."
+    local users member_id
+    users="$(auth_get user)"
+    echo "${users}" | jq -e '.success == true' >/dev/null \
+        || { echo "ERROR: list users failed: ${users}"; return 1; }
+    member_id="$(echo "${users}" | jq -r '[.data[]? | select(.username=="routing-member")] | .[0].id // empty')"
+    if [[ -z "${member_id}" ]]; then
+        r="$(auth_post user '{"username":"routing-member","password":"RouteMember!2026","role":1}')"
+        need_success "create user routing-member" "${r}" || return 1
+        member_id="$(echo "${r}" | jq -r '.data')"
+    fi
+
+    echo "==> Seeding member-owned routing notifier and group..."
+    local mjar mcreds mtoken mcsrf
+    mjar="$(mktemp)"
+    mcreds="$(api_login "${base}" "${mjar}" routing-member 'RouteMember!2026')" \
+        || { rm -f "${mjar}"; return 1; }
+    mtoken="$(echo "${mcreds}" | sed -n '1p')"
+    mcsrf="$(echo "${mcreds}" | sed -n '2p')"
+    mauth_post() { # mauth_post <path> <json> -> prints body (member auth)
+        curl -s -b "${mjar}" -X POST "${base}/api/v1/$1" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${mtoken}" \
+            -H "X-CSRF-Token: ${mcsrf}" \
+            -d "$2"
+    }
+    mauth_get() { # mauth_get <path> -> prints body (member auth)
+        curl -s -b "${mjar}" "${base}/api/v1/$1" \
+            -H "Authorization: Bearer ${mtoken}"
+    }
+    local mn mnid
+    mn="$(mauth_get notification)"
+    echo "${mn}" | jq -e '.success == true' >/dev/null \
+        || { echo "ERROR: member list notifications failed: ${mn}"; rm -f "${mjar}"; return 1; }
+    mnid="$(echo "${mn}" | jq -r '[.data[]? | select(.name=="member-routing-webhook")] | .[0].id // empty')"
+    if [[ -z "${mnid}" ]]; then
+        r="$(mauth_post notification '{"name":"member-routing-webhook","url":"https://routes.example.com/hooks/member-routing","request_method":2,"request_type":1,"skip_check":true}')"
+        need_success "member create notification member-routing-webhook" "${r}" \
+            || { rm -f "${mjar}"; return 1; }
+        mnid="$(echo "${r}" | jq -r '.data')"
+    fi
+    local mg mgid
+    mg="$(mauth_get notification-group)"
+    echo "${mg}" | jq -e '.success == true' >/dev/null \
+        || { echo "ERROR: member list notification-groups failed: ${mg}"; rm -f "${mjar}"; return 1; }
+    mgid="$(echo "${mg}" | jq -r '[.data[]? | select(.group.name=="member-routing")] | .[0].group.id // empty')"
+    if [[ -z "${mgid}" ]]; then
+        r="$(mauth_post notification-group "{\"name\":\"member-routing\",\"notifications\":[${mnid}]}")"
+        need_success "member create group member-routing" "${r}" \
+            || { rm -f "${mjar}"; return 1; }
+        mgid="$(echo "${r}" | jq -r '.data')"
+    fi
+    rm -f "${mjar}"
+
     # Deterministic offline public server for scenarios whose public service
     # summary needs a nonempty guest-visible server list (e.g. Official
     # frontend service cards). Servers have no creation API (agents register
@@ -183,13 +242,31 @@ cmd_seed() {
     token="$(echo "${creds}" | sed -n '1p')"
     local srv pub
     srv="$(curl -s -b "${jar}" "${base}/api/v1/server" -H "Authorization: Bearer ${token}")"
-    echo "${srv}" | jq -e '.success == true and ([.data[] | select(.id==9001)] | length == 1) and ([.data[] | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[] | select(.id==9001 and .hide_for_guest==true)] | length == 0)' >/dev/null \
+    echo "${srv}" | jq -e '.success == true and ([.data[]? | select(.id==9001)] | length == 1) and ([.data[]? | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[]? | select(.id==9001 and .hide_for_guest==true)] | length == 0)' >/dev/null \
         || { echo "ERROR: edge-node-01 not visible to admin: ${srv}"; return 1; }
     pub="$(curl -s "${base}/api/v1/service/server")"
     echo "${pub}" | jq -e '.success == true and (.data | index(9001) != null)' >/dev/null \
         || { echo "ERROR: edge-node-01 not guest-visible: ${pub}"; return 1; }
 
-    echo "==> seed PASS (2 notifications, 2 groups, 3 alert rules, 3 services, 1 offline public server)."
+    echo "==> Verifying routing-member fixture..."
+    local mjar2 mcreds2 mtoken2
+    mjar2="$(mktemp)"
+    mcreds2="$(api_login "${base}" "${mjar2}" routing-member 'RouteMember!2026')" \
+        || { rm -f "${mjar2}"; return 1; }
+    mtoken2="$(echo "${mcreds2}" | sed -n '1p')"
+    local users2 mnot mgrp
+    users2="$(curl -s -b "${jar}" "${base}/api/v1/user" -H "Authorization: Bearer ${token}")"
+    echo "${users2}" | jq -e '.success == true and ([.data[]? | select(.username=="routing-member" and .role==1)] | length == 1)' >/dev/null \
+        || { echo "ERROR: routing-member role check failed: ${users2}"; rm -f "${mjar2}"; return 1; }
+    mnot="$(curl -s -b "${mjar2}" "${base}/api/v1/notification" -H "Authorization: Bearer ${mtoken2}")"
+    echo "${mnot}" | jq -e '.success == true and ([.data[]? | .name] == ["member-routing-webhook"])' >/dev/null \
+        || { echo "ERROR: member notifier check failed: ${mnot}"; rm -f "${mjar2}"; return 1; }
+    mgrp="$(curl -s -b "${mjar2}" "${base}/api/v1/notification-group" -H "Authorization: Bearer ${mtoken2}")"
+    echo "${mgrp}" | jq -e '.success == true and ([.data[]? | .group.name] == ["member-routing"]) and ([(.data // [])[0].notifications] | .[0] | length > 0)' >/dev/null \
+        || { echo "ERROR: member group check failed: ${mgrp}"; rm -f "${mjar2}"; return 1; }
+    rm -f "${mjar2}"
+
+    echo "==> seed PASS (3 notifications, 3 groups, 3 alert rules, 3 services, 1 offline public server, routing-member)."
 }
 
 cmd_verify() {
@@ -216,12 +293,15 @@ cmd_verify() {
         fi
     }
 
-    check "2 notifications with fixed names" \
-        '.success == true and ([.data[] | .name] | sort == ["ops-webhook-backup","ops-webhook-primary"])' \
+    check "3 notifications with fixed names (2 ops + member)" \
+        '.success == true and ([.data[]? | .name] | sort == ["member-routing-webhook","ops-webhook-backup","ops-webhook-primary"]) and ([.data[]? | select(.name=="member-routing-primary")] | length == 0)' \
         "notification"
-    check "2 notification groups with fixed names + membership" \
-        '.success == true and ([.data[] | .group.name] | sort == ["ops-backup","ops-oncall"]) and ([.data[] | select(.group.name=="ops-oncall") | .notifications | sort] | .[0] | length == 2) and ([.data[] | select(.group.name=="ops-backup") | .notifications | length] | .[0] == 1)' \
+    check "3 notification groups with fixed names + membership" \
+        '.success == true and ([.data[]? | .group.name] | sort == ["member-routing","ops-backup","ops-oncall"]) and ([.data[]? | select(.group.name=="member-routing-primary")] | length == 0) and ([.data[]? | select(.group.name=="ops-oncall") | .notifications | sort] | .[0] | length == 2) and ([.data[]? | select(.group.name=="ops-backup") | .notifications | length] | .[0] == 1) and ([.data[]? | select(.group.name=="member-routing") | .notifications | length] | .[0] > 0)' \
         "notification-group"
+    check "routing-member exists with RoleMember" \
+        '.success == true and ([.data[]? | select(.username=="routing-member" and .role==1)] | length == 1)' \
+        "user"
     check "3 alert rules with fixed names + enable flags + non-null arrays" \
         '.success == true and ([.data[] | .name] | sort == ["high-cpu-warning","memory-critical","server-offline-watch"]) and ([.data[] | select(.name=="server-offline-watch") | .enable] | .[0] == false) and ([.data[] | select(.name=="high-cpu-warning") | .rules[0].type] | .[0] == "cpu") and ([.data[] | select(.fail_trigger_tasks == null or .recover_trigger_tasks == null)] | length == 0)' \
         "alert-rule"
@@ -229,7 +309,7 @@ cmd_verify() {
         '.success == true and ([.data[] | .name] | sort == ["api-tcp-probe","gateway-ping","storefront-site"]) and ([.data[] | select(.name=="storefront-site") | .type] | .[0] == 1) and ([.data[] | select(.name=="gateway-ping") | .type] | .[0] == 2) and ([.data[] | select(.name=="api-tcp-probe") | .type] | .[0] == 3) and ([.data[] | select(.fail_trigger_tasks == null or .recover_trigger_tasks == null or .skip_servers == null)] | length == 0)' \
         "service/list"
     check "1 offline public server edge-node-01 (public, admin-owned)" \
-        '.success == true and ([.data[] | select(.id==9001)] | length == 1) and ([.data[] | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[] | select(.id==9001 and .hide_for_guest==true)] | length == 0)' \
+        '.success == true and ([.data[]? | select(.id==9001)] | length == 1) and ([.data[]? | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[]? | select(.id==9001 and .hide_for_guest==true)] | length == 0)' \
         "server"
 
     local pub
@@ -241,11 +321,36 @@ cmd_verify() {
         fail=1
     fi
 
+    local mjar mcreds mtoken
+    mjar="$(mktemp)"
+    mcreds="$(api_login "${base}" "${mjar}" routing-member 'RouteMember!2026')" || { fail=1; rm -f "${mjar}"; }
+    if [[ -n "${mcreds:-}" ]]; then
+        mtoken="$(echo "${mcreds}" | sed -n '1p')"
+        mcheck() { # mcheck <label> <jq-program> <url-path> (member auth)
+            local label="$1" prog="$2" path="$3"
+            local body
+            body="$(curl -s -b "${mjar}" "${base}/api/v1/${path}" -H "Authorization: Bearer ${mtoken}")"
+            if echo "${body}" | jq -e "${prog}" >/dev/null; then
+                echo "ok: ${label}"
+            else
+                echo "MISMATCH: ${label}: ${body}"
+                fail=1
+            fi
+        }
+        mcheck "member sees exactly own notifier" \
+            '.success == true and ([.data[]? | .name] == ["member-routing-webhook"])' \
+            "notification"
+        mcheck "member sees exactly own group, no ops groups, nonempty membership" \
+            '.success == true and ([.data[]? | .group.name] == ["member-routing"]) and ([(.data // [])[0].notifications] | .[0] | length > 0)' \
+            "notification-group"
+        rm -f "${mjar}"
+    fi
+
     if [[ "${fail}" -ne 0 ]]; then
         echo "==> verify FAIL"
         return 1
     fi
-    echo "==> verify PASS (2 notifications, 2 groups, 3 alert rules, 3 services, 1 offline public server)."
+    echo "==> verify PASS (3 notifications, 3 groups, 3 alert rules, 3 services, 1 offline public server, routing-member)."
 }
 
 # Minimal oracle: admin/admin login + one notification-group CRUD roundtrip.
@@ -353,7 +458,7 @@ Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
 
 Commands:
   deploy               Build image from source, start container, wait for health
-  seed                 Create deterministic acceptance seed (2 notif, 2 groups, 3 alerts, 3 services, 1 offline public server)
+  seed                 Create deterministic acceptance seed (3 notif, 3 groups, 3 alerts, 3 services, 1 offline public server, routing-member)
   verify               Assert exact seed counts/names via API (exit non-zero on mismatch)
   seed-verify-minimal  Login (admin/admin) + notification-group CRUD oracle
   reset                Stop container, remove container and data volume (not image)
