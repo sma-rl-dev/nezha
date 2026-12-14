@@ -79,6 +79,8 @@ cmd_deploy() {
 # Deterministic acceptance seed: small coherent "acme-ops" monitoring setup.
 # 2 notifications (webhooks, skip_check) -> 2 groups -> 3 alert rules + 3 services.
 # All names fixed; services use cover=0 (all servers) so no agent servers needed.
+# Plus 1 offline public server (edge-node-01, id 9001, HideForGuest=false) via
+# direct SQLite INSERT + container restart, for public service-summary scenarios.
 api_login() {
     local base="$1" jar="$2"
     local login
@@ -156,7 +158,38 @@ cmd_seed() {
     r="$(auth_post service "{\"name\":\"api-tcp-probe\",\"target\":\"api.example.com:443\",\"type\":3,\"cover\":0,\"duration\":60,\"notify\":false,\"notification_group_id\":${g1},\"fail_trigger_tasks\":[],\"recover_trigger_tasks\":[],\"skip_servers\":{}}")"
     need_success "create service api-tcp-probe" "${r}" || return 1
 
-    echo "==> seed PASS (2 notifications, 2 groups, 3 alert rules, 3 services)."
+    # Deterministic offline public server for scenarios whose public service
+    # summary needs a nonempty guest-visible server list (e.g. Official
+    # frontend service cards). Servers have no creation API (agents register
+    # over gRPC), so insert the SQLite row directly, then restart the
+    # container so the in-memory server cache reloads it from the DB.
+    # Idempotent: fixed id 9001 + fixed uuid, delete-then-insert.
+    echo "==> Seeding offline public server edge-node-01..."
+    rm -f "${jar}"
+    local admin_id
+    admin_id="$(docker exec "${CONTAINER_NAME}" sqlite3 /dashboard/data/sqlite.db "SELECT id FROM users WHERE username='admin' ORDER BY id LIMIT 1;")"
+    [[ -n "${admin_id}" ]] || { echo "ERROR: admin user not found"; return 1; }
+    docker exec "${CONTAINER_NAME}" sqlite3 /dashboard/data/sqlite.db \
+        "DELETE FROM servers WHERE id=9001 OR uuid='edge-node-01-offline-uuid-0001'; INSERT INTO servers (id, created_at, updated_at, user_id, name, uuid, note, public_note, display_index, hide_for_guest, enable_d_dns, ddns_profiles_raw, override_ddns_domains_raw) VALUES (9001, datetime('now'), datetime('now'), ${admin_id}, 'edge-node-01', 'edge-node-01-offline-uuid-0001', '', '', 0, 0, 0, '[]', '{}');" \
+        || { echo "ERROR: server INSERT failed"; return 1; }
+
+    echo "==> Restarting dashboard to reload server cache..."
+    docker restart "${CONTAINER_NAME}" >/dev/null
+    wait_healthy || return 1
+
+    echo "==> Verifying offline public server visible to admin and guests..."
+    jar="$(mktemp)"
+    creds="$(api_login "${base}" "${jar}")" || return 1
+    token="$(echo "${creds}" | sed -n '1p')"
+    local srv pub
+    srv="$(curl -s -b "${jar}" "${base}/api/v1/server" -H "Authorization: Bearer ${token}")"
+    echo "${srv}" | jq -e '.success == true and ([.data[] | select(.id==9001)] | length == 1) and ([.data[] | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[] | select(.id==9001 and .hide_for_guest==true)] | length == 0)' >/dev/null \
+        || { echo "ERROR: edge-node-01 not visible to admin: ${srv}"; return 1; }
+    pub="$(curl -s "${base}/api/v1/service/server")"
+    echo "${pub}" | jq -e '.success == true and (.data | index(9001) != null)' >/dev/null \
+        || { echo "ERROR: edge-node-01 not guest-visible: ${pub}"; return 1; }
+
+    echo "==> seed PASS (2 notifications, 2 groups, 3 alert rules, 3 services, 1 offline public server)."
 }
 
 cmd_verify() {
@@ -195,12 +228,24 @@ cmd_verify() {
     check "3 service monitors with fixed names + types + non-null arrays" \
         '.success == true and ([.data[] | .name] | sort == ["api-tcp-probe","gateway-ping","storefront-site"]) and ([.data[] | select(.name=="storefront-site") | .type] | .[0] == 1) and ([.data[] | select(.name=="gateway-ping") | .type] | .[0] == 2) and ([.data[] | select(.name=="api-tcp-probe") | .type] | .[0] == 3) and ([.data[] | select(.fail_trigger_tasks == null or .recover_trigger_tasks == null or .skip_servers == null)] | length == 0)' \
         "service/list"
+    check "1 offline public server edge-node-01 (public, admin-owned)" \
+        '.success == true and ([.data[] | select(.id==9001)] | length == 1) and ([.data[] | select(.id==9001) | .name] | .[0] == "edge-node-01") and ([.data[] | select(.id==9001 and .hide_for_guest==true)] | length == 0)' \
+        "server"
+
+    local pub
+    pub="$(curl -s "${base}/api/v1/service/server")"
+    if echo "${pub}" | jq -e '.success == true and (.data | index(9001) != null)' >/dev/null; then
+        echo "ok: edge-node-01 guest-visible in public service/server list"
+    else
+        echo "MISMATCH: edge-node-01 missing from public service/server list: ${pub}"
+        fail=1
+    fi
 
     if [[ "${fail}" -ne 0 ]]; then
         echo "==> verify FAIL"
         return 1
     fi
-    echo "==> verify PASS (2 notifications, 2 groups, 3 alert rules, 3 services)."
+    echo "==> verify PASS (2 notifications, 2 groups, 3 alert rules, 3 services, 1 offline public server)."
 }
 
 # Minimal oracle: admin/admin login + one notification-group CRUD roundtrip.
@@ -308,7 +353,7 @@ Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
 
 Commands:
   deploy               Build image from source, start container, wait for health
-  seed                 Create deterministic acceptance seed (2 notif, 2 groups, 3 alerts, 3 services)
+  seed                 Create deterministic acceptance seed (2 notif, 2 groups, 3 alerts, 3 services, 1 offline public server)
   verify               Assert exact seed counts/names via API (exit non-zero on mismatch)
   seed-verify-minimal  Login (admin/admin) + notification-group CRUD oracle
   reset                Stop container, remove container and data volume (not image)
